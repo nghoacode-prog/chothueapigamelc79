@@ -1,0 +1,1085 @@
+"""
+PAW TX API v2 — API phân tích Tài/Xỉu + trang quản trị.
+Chạy:  gunicorn app:app --workers 1 --threads 8 --timeout 60
+       (BẮT BUỘC --workers 1: dữ liệu + luồng nạp nằm trong RAM của 1 tiến trình)
+
+API (JSON, mở cho mọi người, bật "bắt buộc key" trong admin nếu muốn bán):
+  GET /tx/hu      GET /tx/md5      (/tx/hũ cũng được)
+  GET /tx/<bàn>?format=text        → dạng chữ từng dòng
+  GET /tx/<bàn>/lich-su?limit=50   → lịch sử dự đoán thật có icon
+Admin: ADMIN_PATH (mặc định /admin)
+
+Biến môi trường:
+  ADMIN_PASSWORD hoặc ADMIN_PASSWORD_HASH (werkzeug)   — bắt buộc để vào admin
+  SECRET_KEY            — giữ phiên đăng nhập qua restart
+  ADMIN_PATH            — đổi đường dẫn admin
+  ADMIN_TOTP_SECRET     — bật 2FA (base32, dùng Google Authenticator/Authy)
+  API_URL_HU / API_URL_MD5 — nguồn dữ liệu; nhiều mirror cách nhau bằng dấu phẩy
+  API_KEY               — key chủ (luôn hợp lệ khi bật "bắt buộc key")
+  STORE_FILE            — file lưu (mặc định data.json)
+  GIST_TOKEN + GIST_ID  — sao lưu lên GitHub Gist (Render free xoá đĩa mỗi lần deploy)
+  POLL_SEC              — nhịp nạp nguồn (mặc định 3 giây)
+"""
+import os, json, time, hmac, secrets, threading, math, hashlib, base64, struct
+from collections import deque
+from datetime import datetime, timezone, timedelta
+import requests
+from flask import Flask, request, session, redirect, abort, Response, g
+from werkzeug.middleware.proxy_fix import ProxyFix
+from werkzeug.security import check_password_hash
+
+def _urls(name, default):
+    v = os.getenv(name, default) or default
+    return [u.strip() for u in v.split(",") if u.strip()] or [default]
+
+URLS = {"hu":  _urls("API_URL_HU",  "https://wtx.tele68.com/v1/tx/sessions"),
+        "md5": _urls("API_URL_MD5", "https://wtxmd52.tele68.com/v1/txmd5/sessions")}
+TEN  = {"hu": "Bàn Hũ", "md5": "Bàn MD5"}
+HIEN = {"TAI": "TÀI", "XIU": "XỈU"}
+ICON = {"WIN": "✅", "LOSE": "❌"}
+VN   = timezone(timedelta(hours=7))
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "")
+ADMIN_HASH     = os.getenv("ADMIN_PASSWORD_HASH", "")
+TOTP_SECRET    = os.getenv("ADMIN_TOTP_SECRET", "").replace(" ", "").upper()
+API_KEY        = os.getenv("API_KEY", "")
+STORE          = os.getenv("STORE_FILE", "data.json")
+GIST_TOKEN     = os.getenv("GIST_TOKEN", "")
+GIST_ID        = os.getenv("GIST_ID", "")
+try:    POLL = max(1.5, min(30.0, float(os.getenv("POLL_SEC", "3") or 3)))
+except ValueError: POLL = 3.0
+BOOT = time.time()
+
+CAP = 8
+MAX_BO_NHO = 1500      # số phiên lưu dồn mỗi bàn (nguồn chỉ trả ~105)
+CUA_SO     = 600       # số phiên gần nhất cho chuyên gia đọc
+BUOC_BT    = 150       # số vị trí chấm lại (walk-forward) để học trọng số + backtest
+ETA, GIAM  = 0.6, 0.96
+HIST_MAX   = 200
+
+# ═══════════════ ENGINE (giữ nguyên bộ chuyên gia walk-forward của bản cũ) ═══════════════
+
+def _logit(p):
+    p = min(max(p, 0.15), 0.85)          # không chuyên gia nào được tuyên bố chắc quá 85%
+    return math.log(p / (1 - p))
+
+def _sig(z):
+    return 1 / (1 + math.exp(-z))
+
+def _nhom_diem(p):
+    return None if p is None else (0 if p <= 7 else 1 if p <= 10 else 2 if p <= 13 else 3)
+
+def chuyen_gia(seq, pts):
+    """Mỗi chuyên gia trả P(phiên tới = TÀI) chỉ dựa trên quá khứ seq (T/X). Luôn có đủ ngay cả khi dữ liệu ngắn."""
+    n = len(seq); base = (seq.count("T") + 1) / (n + 2)
+    out = {"Nền (tần suất chung)": base}
+    for k in (1, 2, 3, 4):
+        if n <= k + 1: continue
+        ctx = seq[n - k:]
+        t = x = 0
+        for i in range(k, n):
+            if seq[i - k:i] == ctx:
+                if seq[i] == "T": t += 1
+                else: x += 1
+        out["Mẫu %d phiên" % k] = (t + 6 * base) / (t + x + 6)       # kéo về nền khi ít mẫu (Bayes)
+    last = seq[-1]; r = 1
+    while r < n and seq[n - 1 - r] == last: r += 1
+    rc = min(r, 6); cont = tot = 0; run = 1
+    for i in range(1, n):
+        if min(run, 6) == rc:
+            tot += 1; cont += seq[i] == seq[i - 1]
+        run = run + 1 if seq[i] == seq[i - 1] else 1
+    pc = (cont + 3) / (tot + 6)
+    out["Bệt/đảo theo độ dài cầu"] = pc if last == "T" else 1 - pc
+    w = seq[-12:]; chuyen = [w[i] != w[i - 1] for i in range(1, len(w))]
+    if chuyen:
+        pf = (sum(chuyen) + 2) / (len(chuyen) + 4)                      # tỷ lệ đảo chiều gần đây
+        out["Nhịp 1-1"] = pf if last == "X" else 1 - pf
+    for w_ in (10, 20):
+        if n >= w_:
+            f = seq[-w_:].count("T") / w_
+            out["Hồi về TB %d" % w_] = 0.5 + (0.5 - f) * 0.4
+            out["Đà %d" % w_] = 0.5 + (f - 0.5) * 0.4
+    g = _nhom_diem(pts[-1]) if pts else None
+    if g is not None:
+        t = x = 0
+        for i in range(1, n):
+            if _nhom_diem(pts[i - 1]) == g:
+                if seq[i] == "T": t += 1
+                else: x += 1
+        if t + x:
+            out["Điểm xúc xắc trước"] = (t + 8 * base) / (t + x + 8)
+    # ── Họ chuyên gia CẦU: đọc chuỗi theo "đợt" (độ dài từng cầu bệt) để thấy cầu gãy/chuyển (1-1 → 1-2 → bệt…)
+    runs = []
+    for c_ in seq:
+        if runs and runs[-1][0] == c_: runs[-1][1] += 1
+        else: runs.append([c_, 1])
+    cur = min(runs[-1][1], CAP); done = [min(x[1], CAP) for x in runs[:-1]]
+    for H, tenH in ((16, "ngắn"), (50, "vừa"), (0, "dài")):
+        Lh = done[-H:] if H else done
+        if len(Lh) < 4: continue
+        p_ = 0.5
+        for o in range(0, 4):                                    # bậc 0..3: nhớ 0-3 đợt liền trước làm ngữ cảnh
+            if o > len(Lh): break
+            ctx = tuple(Lh[len(Lh) - o:]) if o else ()
+            risk = cont = 0
+            for j in range(o, len(Lh)):
+                if o and tuple(Lh[j - o:j]) != ctx: continue
+                if Lh[j] >= cur:
+                    risk += 1; cont += Lh[j] > cur
+            p_ = (cont + 3 * p_) / (risk + 3)                    # xác suất cầu đang chạy còn kéo dài thêm (lùi dần về bậc thấp)
+            if o >= 1: out["Cầu %s bậc %d" % (tenH, o)] = p_ if last == "T" else 1 - p_
+    for per in (2, 3, 4, 5, 6):                                  # chu kỳ lặp: 1-1 (2), 1-2 (3), 2-2 (4), 2-3 (5), 3-3 (6)
+        for w_, tn in ((10, "nhanh"), (30, "chậm")):
+            if n > per + w_:
+                m_ = sum(seq[i] == seq[i - per] for i in range(n - w_, n)); q_ = (m_ + 2) / (w_ + 4)
+                out["Chu kỳ %d %s" % (per, tn)] = q_ if seq[n - per] == "T" else 1 - q_
+    return out
+
+def phan_tich(seq, pts=None):
+    """Luôn trả một phía TAI/XIU. Trọng số chuyên gia học walk-forward trên chính chuỗi (không nhìn trước tương lai)."""
+    seq = [c for c in seq if c in ("T", "X")][-CUA_SO:]
+    if not seq: seq = ["T"]
+    pts = (pts if pts and len(pts) >= len(seq) else [None] * len(seq))[-len(seq):]
+    n = len(seq); loss = {}; dung = tong = 0
+    for i in range(max(8, n - BUOC_BT), n):
+        ps = chuyen_gia(seq[:i], pts[:i])
+        if loss:
+            ws = {k: math.exp(-ETA * 20 * (loss.get(k, 0.69) - min(loss.values()))) for k in ps}
+            z = sum(ws[k] * _logit(ps[k]) for k in ps) / sum(ws.values())
+            tong += 1; dung += (_sig(z) >= 0.5) == (seq[i] == "T")
+        for k, p in ps.items():
+            y = 1.0 if seq[i] == "T" else 0.0
+            l = -(y * math.log(max(p, 1e-6)) + (1 - y) * math.log(max(1 - p, 1e-6)))
+            loss[k] = loss.get(k, 0.69) * GIAM + l * (1 - GIAM)
+    ps = chuyen_gia(seq, pts)
+    ws = {k: math.exp(-ETA * 20 * (loss.get(k, 0.69) - min(loss.values() or [0.69]))) for k in ps}
+    tw = sum(ws.values())
+    z = sum(ws[k] * _logit(ps[k]) for k in ps) / tw
+    p = _sig(z * min(1.0, n / 60))          # dữ liệu càng ngắn càng co về 50%, không phóng đại tin cậy
+    if abs(p - 0.5) < 1e-9: p = 0.5 + (0.001 if ps["Nền (tần suất chung)"] >= 0.5 else -0.001)
+    ds = [{"ten": k, "p_tai": round(100 * ps[k], 1), "w": round(100 * ws[k] / tw, 1)} for k in ps]
+    ds.sort(key=lambda a: -a["w"])
+    return {"du_doan": "T" if p >= 0.5 else "X", "p_tai": round(100 * p, 1),
+            "do_tin_cay": round(100 * max(p, 1 - p), 1), "chuyen_gia": ds,
+            "backtest": {"dung": int(dung), "tong": tong, "ty_le": round(100 * dung / tong, 1) if tong else None}}
+
+
+# ═══════════════ NẠP DỮ LIỆU NGUỒN (nhiều mirror + hạn chót cứng, không bao giờ treo) ═══════════════
+_HTTP = requests.Session()
+_HTTP.headers.update({"User-Agent": "Mozilla/5.0 (PAW-TX/2)", "Accept": "application/json"})
+SONG = {}                      # bàn -> mirror đang sống
+
+def bay_gio():
+    return datetime.now(VN).strftime("%H:%M:%S %d/%m/%Y")
+
+def _parse(d):
+    rows = d.get("list") if isinstance(d, dict) else d
+    got = {}
+    for it in rows or []:
+        if not isinstance(it, dict):
+            continue
+        try:
+            sid = int(it.get("id") or it.get("phien") or 0)
+            if sid <= 0:
+                continue
+            res = None; point = None; d3 = []
+            kq = str(it.get("resultTruyenThong") or it.get("ket_qua") or "").strip().lower().replace("ỉ", "i")
+            if kq in ("tai", "t"): res = "TAI"
+            elif kq in ("xiu", "x"): res = "XIU"
+            raw = it.get("dices")
+            if raw is None: raw = it.get("xuc_xac")
+            if isinstance(raw, (list, tuple)) and len(raw) >= 3:
+                d3 = [int(x) for x in raw[:3]]
+                point = sum(d3)
+            else:
+                for kk in ("point", "tong"):
+                    if it.get(kk) is not None:
+                        point = int(it[kk]); break
+            if res is None and point is not None:
+                res = "TAI" if point >= 11 else "XIU"
+            if res is None:
+                continue
+            got[sid] = {"id": sid, "dices": d3, "point": point, "result": res}
+        except (TypeError, ValueError, KeyError):
+            continue
+    return [got[k] for k in sorted(got)]
+
+def _fetch_one(url, han=9.0):
+    """GET ở luồng riêng, quá hạn chót là bỏ — nguồn nhỏ giọt không giữ được luồng chính."""
+    box = {}
+    def work():
+        try:
+            r = _HTTP.get(url, timeout=(3.5, 6)); r.raise_for_status()
+            box["rows"] = _parse(r.json())
+        except Exception as e:
+            box["err"] = "%s: %s" % (type(e).__name__, str(e)[:90])
+    th = threading.Thread(target=work, daemon=True); th.start(); th.join(han)
+    if th.is_alive(): return [], "nguồn phản hồi quá %ds" % int(han)
+    if "err" in box: return [], box["err"]
+    return box.get("rows") or [], ("" if box.get("rows") else "nguồn trả danh sách rỗng")
+
+def doc_nguon(ban):
+    t0 = time.time(); ds = URLS[ban]; ok = SONG.get(ban); err = ""
+    for u in ([ok] if ok in ds else []) + [x for x in ds if x != ok]:
+        if time.time() - t0 > 14: break
+        rows, err = _fetch_one(u)
+        if rows:
+            SONG[ban] = u
+            return rows, ""
+    return [], err or "không đọc được API nguồn"
+
+# ═══════════════ TRẠNG THÁI + LƯU TRỮ ═══════════════
+LOCK = threading.RLock()
+def _moi_ban():
+    return {"lich_su": [], "cho": None, "moi": None, "bat": True, "loi": "đang tải", "chuoi": [],
+            "ok_ts": 0.0, "ms": 0, "n_ok": 0, "n_loi": 0, "mirror": ""}
+DATA = {b: _moi_ban() for b in URLS}
+CFG = {"yeu_cau_key": False}
+KEYS = {}                                   # id -> {id,nhan,tien_to,hash,tao,het_han,rpm,khoa,goi,lan_cuoi,ip_cuoi}
+AUDIT = deque(maxlen=120)                   # thao tác admin
+NHAT_KY = deque(maxlen=120)                 # đăng nhập
+API_LOG = deque(maxlen=200)                 # gọi API
+SAN_SANG = {b: threading.Event() for b in URLS}
+_dirty = {"file": 0.0, "gist": 0.0}
+_gist_state = {"ok": None, "t": 0.0, "msg": ""}
+
+def _doc_gist():
+    if not (GIST_TOKEN and GIST_ID): return None
+    try:
+        r = requests.get("https://api.github.com/gists/" + GIST_ID, headers={"Authorization": "token " + GIST_TOKEN}, timeout=(3, 8))
+        raw = (r.json().get("files") or {}).get("paw_tx_v2.json", {}).get("content")
+        return json.loads(raw) if raw else None
+    except Exception:
+        return None
+
+def _nap(store):
+    if not isinstance(store, dict): return
+    for b, v in store.items():
+        if b in DATA and isinstance(v, dict): DATA[b].update(v)
+    if isinstance(store.get("_cfg"), dict): CFG.update(store["_cfg"])
+    if isinstance(store.get("_keys"), dict): KEYS.update(store["_keys"])
+    for x in reversed(store.get("_audit") or []): AUDIT.appendleft(x)
+    for x in reversed(store.get("_nhatky") or []): NHAT_KY.appendleft(x)
+
+def _khoi_dong():
+    st = None
+    try:
+        with open(STORE, encoding="utf-8") as f: st = json.load(f)
+    except (OSError, ValueError):
+        st = _doc_gist()
+    _nap(st)
+    for b in DATA:
+        d = DATA[b]
+        d["lich_su"] = [h for h in d.get("lich_su", []) if h.get("trang") in ("WIN", "LOSE")][:HIST_MAX]
+        m = d.get("moi")
+        if not (isinstance(m, dict) and "xuc_xac" in m and "phien_truoc" in m):
+            d["moi"] = None; d["cho"] = None
+        else:
+            SAN_SANG[b].set()                     # có dự đoán lưu sẵn → API trả ngay cả khi vừa ngủ dậy
+        d["loi"] = "đang tải" if not d["moi"] else ""
+_khoi_dong()
+
+def luu_sau(gist=True):
+    _dirty["file"] = _dirty["file"] or time.time()
+    if gist: _dirty["gist"] = _dirty["gist"] or time.time()
+
+def _ghi_ngay():
+    with LOCK:
+        out = {b: dict(DATA[b]) for b in DATA}
+        out["_cfg"] = dict(CFG); out["_keys"] = dict(KEYS)
+        out["_audit"] = list(AUDIT); out["_nhatky"] = list(NHAT_KY)
+        raw = json.dumps(out, ensure_ascii=False, separators=(",", ":"))
+    tmp = STORE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(raw); f.flush(); os.fsync(f.fileno())
+    os.replace(tmp, STORE)
+    return raw
+
+def _luong_ghi():
+    while True:
+        time.sleep(2)
+        try:
+            if _dirty["file"]:
+                _dirty["file"] = 0.0
+                raw = _ghi_ngay()
+                if _dirty["gist"] and GIST_TOKEN and GIST_ID and time.time() - _gist_state["t"] > 60:
+                    _dirty["gist"] = 0.0; _gist_state["t"] = time.time()
+                    try:
+                        r = requests.patch("https://api.github.com/gists/" + GIST_ID,
+                                           headers={"Authorization": "token " + GIST_TOKEN, "Accept": "application/vnd.github+json"},
+                                           json={"files": {"paw_tx_v2.json": {"content": raw}}}, timeout=(3, 8))
+                        _gist_state["ok"] = r.status_code < 300; _gist_state["msg"] = "HTTP %d" % r.status_code
+                    except Exception as e:
+                        _gist_state["ok"] = False; _gist_state["msg"] = type(e).__name__
+        except Exception as e:
+            print("LỖI GHI:", type(e).__name__, e, flush=True)
+
+# ═══════════════ CẬP NHẬT 1 BÀN ═══════════════
+def cap_nhat(ban):
+    t0 = time.time()
+    rows, err = doc_nguon(ban)
+    ms = int((time.time() - t0) * 1000)
+    with LOCK:
+        d = DATA[ban]; d["ms"] = ms
+        if not rows:
+            d["loi"] = err; d["n_loi"] += 1
+            return False
+        d["loi"] = ""; d["ok_ts"] = time.time(); d["n_ok"] += 1; d["mirror"] = SONG.get(ban, "")
+        cuoi = rows[-1]
+        if d["moi"] and d["moi"]["phien_truoc"] >= cuoi["id"]:
+            SAN_SANG[ban].set()
+            return True
+        kho = {x[0]: x for x in d.get("chuoi", [])}
+        if kho and cuoi["id"] < max(kho) - 500:           # nguồn reset ID → bỏ kho cũ + dự đoán treo
+            kho = {}; d["cho"] = None
+        for r in rows:
+            kho.setdefault(r["id"], [r["id"], "T" if r["result"] == "TAI" else "X", r["point"]])
+        d["chuoi"] = [kho[i] for i in sorted(kho)[-MAX_BO_NHO:]]
+        cho = d["cho"]
+        if cho and cho.get("du_doan"):                       # chấm dự đoán phiên vừa ra
+            r = next((r for r in rows if r["id"] == cho["phien"]), None)
+            if r and not (d["lich_su"] and d["lich_su"][0]["phien"] == r["id"]):
+                d["lich_su"] = ([{"phien": r["id"], "du_doan": cho["du_doan"], "ket_qua": r["result"], "xuc_xac": r["dices"],
+                                  "tong": r["point"], "p": cho.get("p"), "trang": "WIN" if cho["du_doan"] == r["result"] else "LOSE",
+                                  "t": bay_gio()}] + d["lich_su"])[:HIST_MAX]
+        seq = [x[1] for x in d["chuoi"]]; pts = [x[2] for x in d["chuoi"]]
+    try:
+        pt = phan_tich(seq, pts)                             # tính ngoài khoá → request không bị chặn
+    except Exception as e:
+        print("LỖI PHÂN TÍCH:", type(e).__name__, e, flush=True)
+        t_ = seq.count("T")
+        pt = {"du_doan": "T" if t_ * 2 >= len(seq) else "X", "p_tai": 50.0, "do_tin_cay": 50.0, "chuyen_gia": [],
+              "backtest": {"dung": 0, "tong": 0, "ty_le": None}}
+    dd = {"T": "TAI", "X": "XIU"}[pt["du_doan"]]             # luôn có dự đoán, không nghỉ
+    tai = round(100 * seq.count("T") / len(seq), 1)
+    with LOCK:
+        d = DATA[ban]
+        d["cho"] = {"phien": cuoi["id"] + 1, "du_doan": dd, "p": pt["do_tin_cay"]}
+        d["moi"] = {"ban": ban, "phien_truoc": cuoi["id"], "xuc_xac": cuoi["dices"], "tong": cuoi["point"], "ket_qua": cuoi["result"],
+                    "phien_tiep_theo": cuoi["id"] + 1, "du_doan": dd, "p_tai": pt["p_tai"], "do_tin_cay": pt["do_tin_cay"],
+                    "backtest": pt["backtest"], "ti_le": {"tai": tai, "xiu": round(100 - tai, 1), "so_phien": len(seq)},
+                    "phan_tich": pt["chuyen_gia"], "trang_thai": "ĐÃ PHÂN TÍCH", "cap_nhat": bay_gio()}
+    SAN_SANG[ban].set()
+    luu_sau()
+    return True
+
+_LUONG = {}
+def _vong(ban):
+    fails = 0
+    while True:
+        try:
+            if DATA[ban]["bat"]:
+                fails = 0 if cap_nhat(ban) else fails + 1
+        except Exception as e:                               # vòng nạp KHÔNG BAO GIỜ được chết
+            fails += 1; DATA[ban]["loi"] = "lỗi: %s" % type(e).__name__
+            print("LỖI VÒNG NẠP", ban, type(e).__name__, e, flush=True)
+        time.sleep(POLL if fails < 3 else min(30.0, POLL * fails))
+
+def _giu_song():
+    """chó canh: luồng nạp chết thì dựng lại; tự ping chính mình để Render free không ngủ."""
+    base = (os.getenv("KEEPALIVE_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").rstrip("/")
+    last = time.time()
+    while True:
+        time.sleep(20)
+        try:
+            for b in URLS:
+                th = _LUONG.get(b)
+                if th is None or not th.is_alive(): _bat_luong(b)
+            if base and time.time() - last > 540:
+                last = time.time(); _HTTP.get(base + "/health", timeout=(3, 8))
+        except Exception:
+            pass
+
+def _bat_luong(b):
+    th = threading.Thread(target=_vong, args=(b,), daemon=True, name="nap-" + b); _LUONG[b] = th; th.start()
+
+_started = {"on": False}
+def bat_dau():
+    with LOCK:
+        if _started["on"]: return
+        _started["on"] = True
+    for b in URLS: _bat_luong(b)
+    threading.Thread(target=_luong_ghi, daemon=True, name="ghi").start()
+    threading.Thread(target=_giu_song, daemon=True, name="giu-song").start()
+
+# ═══════════════ THỐNG KÊ THẬT (không tô vẽ) ═══════════════
+def _wilson(w, n, z=1.96):
+    if not n: return None
+    p = w / n; den = 1 + z * z / n
+    c = (p + z * z / (2 * n)) / den; h = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / den
+    return [round(100 * max(0, c - h), 1), round(100 * min(1, c + h), 1)]
+
+def _p_don(w, n):
+    """P(thắng ≥ w trong n lệnh nếu chỉ đoán mò 50%) — kiểm định nhị thức chính xác một phía."""
+    if not n: return None
+    return sum(math.comb(n, k) for k in range(w, n + 1)) / 2 ** n
+
+def thong_ke(ls):
+    n = len(ls); w = sum(1 for h in ls if h["trang"] == "WIN"); l = n - w
+    cur = 0; kind = None
+    for h in ls:                                              # ls: mới → cũ
+        if kind is None: kind = h["trang"]
+        if h["trang"] == kind: cur += 1
+        else: break
+    mw = ml = run = 0; prev = None
+    for h in reversed(ls):
+        run = run + 1 if h["trang"] == prev else 1; prev = h["trang"]
+        if prev == "WIN": mw = max(mw, run)
+        else: ml = max(ml, run)
+    chrono = [1 if h["trang"] == "WIN" else 0 for h in reversed(ls)]
+    roll = [round(100 * sum(chrono[i - 19:i + 1]) / 20, 1) for i in range(19, len(chrono))]
+    p = _p_don(w, n); pl = _p_don(l, n)
+    if n < 30: kl = "Mẫu còn ít (%d lệnh) — chưa kết luận được gì." % n
+    elif p is not None and p < 0.01 and w * 2 > n: kl = "Có dấu hiệu thắng hơn đoán mò (p=%.3f). Theo dõi thêm: xem nhiều bàn/nhiều lần dễ ra dương tính giả." % p
+    elif pl is not None and pl < 0.05 and l * 2 > n: kl = "Đang THUA hơn đoán mò có ý nghĩa thống kê (p=%.3f)." % pl
+    else: kl = "Chưa có bằng chứng thắng hơn đoán mò (p=%.2f)." % (p if p is not None else 1)
+    return {"n": n, "win": w, "lose": l, "ty_le": round(100 * w / n, 1) if n else None, "ci95": _wilson(w, n),
+            "p_value": round(p, 4) if p is not None else None, "ket_luan": kl,
+            "chuoi_hien_tai": {"loai": kind, "so": cur}, "chuoi_thang_max": mw, "chuoi_thua_max": ml, "dong": roll[-60:]}
+
+
+# ═══════════════ GIAO DIỆN: ĐĂNG NHẬP ═══════════════
+LOGIN = r"""<!doctype html><html lang="vi"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="robots" content="noindex,nofollow"><meta name="color-scheme" content="dark light">
+<title>Đăng nhập quản trị</title>
+<style nonce="__NONCE__">
+:root{--bg:#070d1a;--card:rgba(17,28,47,.72);--tx:#e8f0fb;--mu:#8da2bf;--ln:rgba(140,170,215,.18);--ac:#27d3a8;--ac2:#4f8cff;--bad:#ff6b78;--in:#0b1424}
+@media(prefers-color-scheme:light){:root{--bg:#eaf1f8;--card:rgba(255,255,255,.82);--tx:#0e1a2e;--mu:#587089;--ln:rgba(40,80,130,.16);--ac:#0e8f74;--ac2:#2c6fe0;--bad:#d4303d;--in:#f4f8fc}}
+*{box-sizing:border-box}html,body{height:100%}
+body{margin:0;display:grid;place-items:center;padding:20px;background:var(--bg);color:var(--tx);font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;overflow:hidden}
+.orb{position:fixed;border-radius:50%;filter:blur(90px);opacity:.55;pointer-events:none;animation:fl 14s ease-in-out infinite alternate}
+.o1{width:46vmax;height:46vmax;background:radial-gradient(circle,var(--ac2),transparent 65%);left:-14vmax;top:-16vmax}
+.o2{width:40vmax;height:40vmax;background:radial-gradient(circle,var(--ac),transparent 65%);right:-12vmax;bottom:-14vmax;animation-delay:-6s}
+@keyframes fl{to{transform:translate(4vmax,3vmax) scale(1.08)}}
+.grid{position:fixed;inset:0;pointer-events:none;opacity:.5;background-image:linear-gradient(var(--ln) 1px,transparent 1px),linear-gradient(90deg,var(--ln) 1px,transparent 1px);background-size:44px 44px;-webkit-mask-image:radial-gradient(circle at 50% 40%,#000,transparent 70%);mask-image:radial-gradient(circle at 50% 40%,#000,transparent 70%)}
+.card{position:relative;width:100%;max-width:410px;padding:34px 30px 26px;border-radius:26px;background:var(--card);border:1px solid var(--ln);-webkit-backdrop-filter:blur(18px);backdrop-filter:blur(18px);box-shadow:0 30px 80px -20px rgba(0,0,0,.55),inset 0 1px 0 rgba(255,255,255,.06);animation:up .55s cubic-bezier(.2,.8,.2,1) both}
+@keyframes up{from{opacity:0;transform:translateY(18px) scale(.985)}}
+.logo{width:62px;height:62px;border-radius:19px;display:grid;place-items:center;margin:0 auto 16px;background:linear-gradient(135deg,var(--ac2),var(--ac));box-shadow:0 12px 30px -8px var(--ac)}
+h1{margin:0;text-align:center;font-size:23px;letter-spacing:-.2px}
+.sub{text-align:center;color:var(--mu);margin:4px 0 22px;font-size:14px}
+label{display:block;font-size:12.5px;font-weight:600;color:var(--mu);margin:14px 0 6px;letter-spacing:.3px;text-transform:uppercase}
+.f{position:relative}
+input{width:100%;font:inherit;color:var(--tx);background:var(--in);border:1.5px solid var(--ln);border-radius:14px;padding:13px 46px 13px 14px;outline:none;transition:border-color .15s,box-shadow .15s}
+input:focus{border-color:var(--ac);box-shadow:0 0 0 4px color-mix(in srgb,var(--ac) 22%,transparent)}
+input.otp{letter-spacing:7px;text-align:center;font-weight:700;font-size:19px;padding-right:14px}
+.eye{position:absolute;right:6px;top:50%;transform:translateY(-50%);width:36px;height:36px;border:0;border-radius:10px;background:transparent;color:var(--mu);cursor:pointer;display:grid;place-items:center}
+.eye:hover{color:var(--tx);background:var(--ln)}
+.hide{display:none}
+.msg{margin:14px 0 0;padding:10px 12px;border-radius:12px;font-size:13.5px;background:color-mix(in srgb,var(--bad) 14%,transparent);border:1px solid color-mix(in srgb,var(--bad) 40%,transparent);color:var(--bad)}
+.caps{margin-top:8px;font-size:12.5px;color:#e5a43a}
+button.go{width:100%;margin-top:20px;padding:14px;border:0;border-radius:14px;font:inherit;font-weight:700;color:#04201a;cursor:pointer;background:linear-gradient(135deg,var(--ac),#7be8cf);box-shadow:0 12px 28px -10px var(--ac);transition:transform .12s,filter .15s}
+button.go:hover{filter:brightness(1.06)}button.go:active{transform:scale(.985)}button.go:disabled{opacity:.55;cursor:not-allowed;filter:grayscale(.4)}
+.foot{margin-top:18px;display:flex;justify-content:center;gap:14px;flex-wrap:wrap;color:var(--mu);font-size:12px}
+.foot span{display:inline-flex;align-items:center;gap:5px}
+.dot{width:6px;height:6px;border-radius:50%;background:var(--ac)}
+</style></head><body>
+<div class="orb o1"></div><div class="orb o2"></div><div class="grid"></div>
+<main class="card">
+<div class="logo"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="#04201a" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7.5 3v5.5c0 4.6-3.1 8.2-7.5 9.5-4.4-1.3-7.5-4.9-7.5-9.5V6L12 3z"/><circle cx="9.5" cy="10" r=".9" fill="#04201a"/><circle cx="14.5" cy="10" r=".9" fill="#04201a"/><circle cx="12" cy="13" r=".9" fill="#04201a"/><circle cx="9.5" cy="16" r=".9" fill="#04201a"/><circle cx="14.5" cy="16" r=".9" fill="#04201a"/></svg></div>
+<h1>Quản trị Tài Xỉu</h1><p class="sub">Khu vực riêng — chỉ dành cho quản trị viên</p>
+<form method="post" id="fm" autocomplete="off">
+<input type="hidden" name="csrf" value="__CSRF__">
+<label for="mk">Mật khẩu</label>
+<div class="f"><input id="mk" type="password" name="mk" required autofocus autocomplete="current-password" placeholder="Nhập mật khẩu quản trị">
+<button type="button" class="eye" id="eye" aria-label="Hiện/ẩn mật khẩu"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z"/><circle cx="12" cy="12" r="3"/></svg></button></div>
+<div class="caps hide" id="caps">⚠ Đang bật Caps Lock</div>
+<div id="otpw" class="hide"><label for="otp">Mã xác thực 2 lớp</label>
+<div class="f"><input id="otp" class="otp" name="otp" inputmode="numeric" maxlength="7" autocomplete="one-time-code" placeholder="••••••"></div></div>
+<div class="msg" id="msg">__LOI__</div>
+<button class="go" id="go" type="submit">Đăng nhập</button>
+</form>
+<div class="foot"><span><i class="dot"></i>Phiên tự hết sau 30 phút</span><span><i class="dot"></i>Sai 5 lần sẽ bị khoá IP</span></div>
+</main>
+<script nonce="__NONCE__">
+(function(){
+var $=function(i){return document.getElementById(i)};
+var mk=$('mk'),eye=$('eye'),go=$('go'),msg=$('msg'),caps=$('caps');
+if('__OTP__'==='1'){$('otpw').classList.remove('hide');$('otp').required=true}
+if(!msg.textContent.trim())msg.classList.add('hide');
+eye.addEventListener('click',function(){mk.type=mk.type==='password'?'text':'password';mk.focus()});
+function cl(e){if(e.getModifierState)caps.classList.toggle('hide',!e.getModifierState('CapsLock'))}
+mk.addEventListener('keydown',cl);mk.addEventListener('keyup',cl);
+$('fm').addEventListener('submit',function(){go.disabled=true;go.textContent='Đang kiểm tra…'});
+var left=parseInt('__KHOA__',10)||0;
+if(left>0){go.disabled=true;(function t(){if(left<=0){go.disabled=false;go.textContent='Đăng nhập';msg.classList.add('hide');return}
+go.textContent='Khoá '+left+'s';left--;setTimeout(t,1000)})()}
+})();
+</script></body></html>"""
+
+
+# ═══════════════ GIAO DIỆN: ADMIN ═══════════════
+ADMIN_PAGE = r"""<!doctype html><html lang="vi"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="robots" content="noindex,nofollow">
+<meta name="color-scheme" content="light dark"><title>Quản trị Tài Xỉu</title>
+<style nonce="__NONCE__">
+:root{--bg:#f1f5f9;--card:#fff;--c2:#f7f9fc;--tx:#0f1b2d;--mu:#667892;--ln:#e2e8f0;--ac:#0e8f74;--ac2:#2c6fe0;--tai:#d6333f;--xiu:#1d6fd6;--ok:#0f9d6a;--bad:#d6333f;--warn:#c98a0b;--sh:0 1px 2px rgba(15,27,45,.05),0 8px 24px -12px rgba(15,27,45,.12)}
+[data-t=dark]{--bg:#0a1220;--card:#111c2f;--c2:#0d1727;--tx:#e6eef9;--mu:#8ea3c0;--ln:#1f2f48;--ac:#2fd5ab;--ac2:#5b94ff;--tai:#ff6f7b;--xiu:#6aaeff;--ok:#33d49a;--bad:#ff6f7b;--warn:#f0b73e;--sh:0 1px 2px rgba(0,0,0,.3),0 8px 24px -12px rgba(0,0,0,.5)}
+*{box-sizing:border-box}html{scroll-padding-top:120px}
+body{margin:0;background:var(--bg);color:var(--tx);font:14.5px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-text-size-adjust:100%}
+button,input,select{font:inherit;color:inherit}
+.top{position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:10px;padding:10px 16px;background:color-mix(in srgb,var(--card) 88%,transparent);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);border-bottom:1px solid var(--ln)}
+.brand{display:flex;align-items:center;gap:9px;font-weight:800;font-size:16px;margin-right:auto}
+.lg{width:30px;height:30px;border-radius:10px;display:grid;place-items:center;background:linear-gradient(135deg,var(--ac2),var(--ac))}
+.chip{font-size:12px;color:var(--mu);padding:4px 10px;border:1px solid var(--ln);border-radius:99px;background:var(--c2);white-space:nowrap}
+.ib{width:36px;height:36px;border-radius:11px;border:1px solid var(--ln);background:var(--c2);cursor:pointer;display:grid;place-items:center;color:var(--mu)}
+.ib:hover{color:var(--tx);border-color:var(--ac)}
+.tabs{position:sticky;top:57px;z-index:19;display:flex;gap:4px;padding:8px 12px;overflow-x:auto;background:var(--bg);border-bottom:1px solid var(--ln);scrollbar-width:none}
+.tabs::-webkit-scrollbar{display:none}
+.tabs button{flex:0 0 auto;border:0;background:transparent;padding:8px 14px;border-radius:10px;cursor:pointer;color:var(--mu);font-weight:600;white-space:nowrap}
+.tabs button.on{background:var(--card);color:var(--ac);box-shadow:var(--sh)}
+main{max-width:1100px;margin:0 auto;padding:16px 14px 70px}
+.tab{display:none}.tab.on{display:block;animation:in .25s ease}
+@keyframes in{from{opacity:0;transform:translateY(6px)}}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(310px,1fr));gap:14px}
+.card{background:var(--card);border:1px solid var(--ln);border-radius:20px;padding:16px;box-shadow:var(--sh);min-width:0}
+.ch{display:flex;align-items:center;gap:8px;margin-bottom:6px}.ch h2{margin:0;font-size:17px;margin-right:auto}
+h3{margin:0 0 10px;font-size:15px}
+.pill{font-size:11.5px;font-weight:700;padding:3px 10px;border-radius:99px;border:1px solid;white-space:nowrap}
+.pill.ok{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 45%,transparent);background:color-mix(in srgb,var(--ok) 11%,transparent)}
+.pill.bad{color:var(--bad);border-color:color-mix(in srgb,var(--bad) 45%,transparent);background:color-mix(in srgb,var(--bad) 11%,transparent)}
+.pill.off{color:var(--mu);border-color:var(--ln);background:var(--c2)}
+.pill.warn{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 45%,transparent);background:color-mix(in srgb,var(--warn) 11%,transparent)}
+.pred{font-size:54px;line-height:1;font-weight:900;text-align:center;letter-spacing:1px;padding:16px 0 8px}
+.pred.TAI{color:var(--tai)}.pred.XIU{color:var(--xiu)}.pred.no{color:var(--mu);font-size:26px}
+.sub{text-align:center;color:var(--mu);font-size:13px}
+.prev{margin:12px 0;padding:10px 12px;border-radius:13px;background:var(--c2);border:1px solid var(--ln);font-size:13.5px;display:flex;flex-wrap:wrap;gap:4px 10px;justify-content:space-between}
+.T{color:var(--tai);font-weight:800}.X{color:var(--xiu);font-weight:800}.W{color:var(--ok);font-weight:800}.L{color:var(--bad);font-weight:800}
+.kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:12px 0}
+.kpi{background:var(--c2);border:1px solid var(--ln);border-radius:13px;padding:9px 6px;text-align:center}
+.kpi b{display:block;font-size:19px;line-height:1.2}.kpi span{font-size:11px;color:var(--mu)}
+.vd{font-size:12.5px;color:var(--mu);padding:9px 12px;border-radius:12px;border-left:3px solid var(--warn);background:var(--c2);margin-bottom:10px}
+.beads{display:grid;grid-template-columns:repeat(20,1fr);gap:3px;margin:10px 0}
+.bd{aspect-ratio:1;border-radius:6px;display:grid;place-items:center;font-size:10px;font-weight:800;color:#fff;background:var(--ok)}
+.bd.l{background:var(--bad)}.bd.e{background:var(--ln);color:transparent}
+.spark{width:100%;height:64px;display:block;margin:6px 0}
+.ex{display:grid;gap:5px;margin:8px 0}
+.exr{display:grid;grid-template-columns:minmax(0,1.5fr) 1fr 38px;gap:8px;align-items:center;font-size:12px;color:var(--mu)}
+.exr i{display:block;height:6px;border-radius:9px;background:var(--ln);overflow:hidden}.exr i u{display:block;height:100%;background:var(--ac2);border-radius:9px}
+.exr span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.btns{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+.b{border:1px solid var(--ln);background:var(--c2);padding:8px 13px;border-radius:11px;cursor:pointer;font-weight:600;text-decoration:none;color:var(--tx);display:inline-block}
+.b:hover{border-color:var(--ac);color:var(--ac)}.b.pri{background:var(--ac);border-color:var(--ac);color:#04201a}.b.pri:hover{color:#04201a;filter:brightness(1.08)}
+.b.dg{color:var(--bad)}.b.dg:hover{border-color:var(--bad);color:var(--bad)}.b:disabled{opacity:.5;cursor:wait}
+.tw{overflow:auto;max-height:68vh;border:1px solid var(--ln);border-radius:14px}
+table{width:100%;border-collapse:collapse;white-space:nowrap;font-size:13.5px}
+th{position:sticky;top:0;background:var(--c2);text-align:left;font-size:11.5px;color:var(--mu);text-transform:uppercase;letter-spacing:.4px}
+td,th{padding:8px 11px;border-bottom:1px solid var(--ln)}
+tr.w td:first-child{box-shadow:inset 3px 0 var(--ok)}tr.l td:first-child{box-shadow:inset 3px 0 var(--bad)}
+tr.w{background:color-mix(in srgb,var(--ok) 6%,transparent)}tr.l{background:color-mix(in srgb,var(--bad) 7%,transparent)}
+.bg{font-size:11.5px;font-weight:800;padding:2px 9px;border-radius:7px;color:#fff;background:var(--ok)}.bg.l{background:var(--bad)}
+.seg{display:inline-flex;border:1px solid var(--ln);border-radius:12px;overflow:hidden;background:var(--c2)}
+.seg button{border:0;background:transparent;padding:7px 14px;cursor:pointer;font-weight:600;color:var(--mu)}.seg button.on{background:var(--ac);color:#04201a}
+.bar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:12px}
+.fm{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;align-items:end}
+label.l{display:block;font-size:12px;font-weight:700;color:var(--mu);margin-bottom:4px}
+input.i,select.i{width:100%;padding:9px 11px;border-radius:11px;border:1.5px solid var(--ln);background:var(--c2);outline:none}
+input.i:focus,select.i:focus{border-color:var(--ac)}
+.sw{display:flex;align-items:center;gap:12px;padding:12px 14px;border-radius:14px;background:var(--c2);border:1px solid var(--ln)}
+.sw p{margin:0;flex:1;font-size:13px;color:var(--mu)}.sw p b{color:var(--tx);display:block;font-size:14.5px}
+.tg{position:relative;width:48px;height:28px;border-radius:99px;border:0;background:var(--ln);cursor:pointer;flex:none;transition:background .2s}
+.tg::after{content:"";position:absolute;top:3px;left:3px;width:22px;height:22px;border-radius:50%;background:#fff;transition:transform .2s;box-shadow:0 1px 3px rgba(0,0,0,.3)}
+.tg.on{background:var(--ac)}.tg.on::after{transform:translateX(20px)}
+.nk{background:color-mix(in srgb,var(--ac) 10%,var(--card));border:1.5px dashed var(--ac);border-radius:14px;padding:12px 14px;margin-top:12px}
+.nk code{display:block;word-break:break-all;font-size:15px;font-weight:700;margin:6px 0;user-select:all}
+.ls{list-style:none;margin:0;padding:0;display:grid;gap:0;max-height:340px;overflow:auto}
+.ls li{padding:8px 4px;border-bottom:1px solid var(--ln);font-size:13px;display:flex;flex-wrap:wrap;gap:2px 10px}.ls li span{color:var(--mu)}
+.ck{display:grid;gap:8px}.ck div{display:flex;gap:10px;align-items:flex-start;padding:10px 12px;border-radius:12px;background:var(--c2);border:1px solid var(--ln);font-size:13px}
+.ck b{display:block;font-size:13.5px}.ck em{font-style:normal;color:var(--mu)}.ck .ic{font-size:16px;line-height:1.3}
+.ep{display:flex;gap:8px;align-items:center;padding:8px 0;border-bottom:1px solid var(--ln);font-size:13px}.ep code{flex:1;word-break:break-all}
+.mu{color:var(--mu)}.hide{display:none!important}
+#toast{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);display:grid;gap:8px;z-index:50;width:min(92vw,420px)}
+#toast div{background:var(--tx);color:var(--bg);padding:11px 15px;border-radius:13px;font-weight:600;box-shadow:0 10px 30px rgba(0,0,0,.3);animation:in .2s}
+@media(max-width:560px){.kpis{grid-template-columns:repeat(2,1fr)}.pred{font-size:46px}.chip.h{display:none}main{padding:12px 10px 70px}.beads{grid-template-columns:repeat(10,1fr)}}
+</style></head><body>
+<header class="top"><div class="brand"><span class="lg"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#04201a" stroke-width="2.4" stroke-linecap="round"><path d="M12 3l7.5 3v5.5c0 4.6-3.1 8.2-7.5 9.5-4.4-1.3-7.5-4.9-7.5-9.5V6L12 3z"/></svg></span>Tài Xỉu · quản trị</div>
+<span class="chip h" id="clock">—</span><span class="chip" id="live">đang tải…</span>
+<button class="ib" id="theme" title="Sáng / tối" aria-label="Đổi giao diện sáng/tối"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12.8A9 9 0 1111.2 3a7 7 0 009.8 9.8z"/></svg></button>
+<button class="ib" data-act="thoat" title="Đăng xuất" aria-label="Đăng xuất"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 01-2-2V5a2 2 0 012-2h4M16 17l5-5-5-5M21 12H9"/></svg></button></header>
+<nav class="tabs" id="tabs"><button data-tab="tq">Tổng quan</button><button data-tab="ls">Lịch sử</button><button data-tab="key">API key</button><button data-tab="nk">Nhật ký</button><button data-tab="ht">Hệ thống</button></nav>
+<main>
+<section class="tab" id="t-tq"><div class="grid" id="cards"><div class="card mu">Đang tải dữ liệu…</div></div></section>
+<section class="tab" id="t-ls"><div class="bar"><div class="seg" id="lsBan"></div><div class="seg" id="lsF"><button data-f="all" class="on">Tất cả</button><button data-f="WIN">Thắng</button><button data-f="LOSE">Thua</button></div><span class="mu" id="lsSum"></span><span style="flex:1"></span><a class="b" id="csv" href="#">Tải CSV</a><button class="b dg" id="lsDel">Xoá lịch sử bàn này</button></div>
+<div class="tw"><table><thead><tr><th>Phiên<th>Dự đoán<th>Tin cậy<th>Kết quả<th>Xúc xắc<th>Tổng<th><th>Lúc</tr></thead><tbody id="lsBody"></tbody></table></div></section>
+<section class="tab" id="t-key"><div class="grid">
+<div class="card"><h3>Chế độ truy cập API</h3><div class="sw"><p><b id="swT">—</b><span id="swD"></span></p><button class="tg" id="swB" aria-label="Bật/tắt bắt buộc key"></button></div>
+<p class="mu" style="margin:10px 2px 0;font-size:12.5px">Khách gọi bằng <code>?key=KEY</code> hoặc header <code>X-API-Key</code>. Tắt = ai có link cũng xem được.</p></div>
+<div class="card"><h3>Tạo key mới</h3><div class="fm"><div><label class="l">Tên / ghi chú khách</label><input class="i" id="kN" maxlength="40" placeholder="VD: Nam Telegram"></div>
+<div><label class="l">Số ngày (0 = vĩnh viễn)</label><input class="i" id="kD" type="number" min="0" step="1" value="7"></div>
+<div><label class="l">Giới hạn lần/phút</label><input class="i" id="kR" type="number" min="1" max="600" value="60"></div>
+<div><button class="b pri" id="kGo" style="width:100%">Tạo key</button></div></div>
+<div class="nk hide" id="kNew"><b>Key mới — chỉ hiện 1 lần</b><code id="kTok"></code><div class="btns"><button class="b" id="kCp">Sao chép key</button><button class="b" id="kCl">Sao chép link</button></div></div></div></div>
+<div class="card" style="margin-top:14px"><h3>Danh sách key (<span id="kCnt">0</span>)</h3><div class="tw"><table><thead><tr><th>Khách<th>Key<th>Hạn<th>Gọi<th>Lần cuối<th>Giới hạn<th>Trạng thái<th></tr></thead><tbody id="kBody"></tbody></table></div></div></section>
+<section class="tab" id="t-nk"><div class="grid">
+<div class="card"><h3>Đăng nhập admin</h3><ul class="ls" id="nkL"></ul></div>
+<div class="card"><h3>Gọi API gần nhất</h3><ul class="ls" id="alL"></ul></div>
+<div class="card"><h3>Thao tác quản trị</h3><ul class="ls" id="auL"></ul></div>
+<div class="card"><h3>IP đang bị khoá</h3><ul class="ls" id="ipL"></ul></div></div></section>
+<section class="tab" id="t-ht"><div class="grid">
+<div class="card"><h3>Kiểm tra an toàn</h3><div class="ck" id="ck"></div></div>
+<div class="card"><h3>Đường dẫn API</h3><div id="eps"></div><p class="mu" style="font-size:12.5px;margin:8px 0 0">Thêm <code>?format=text</code> để xem dạng chữ, <code>/lich-su</code> để xem lịch sử.</p></div>
+<div class="card"><h3>Nguồn dữ liệu</h3><div class="btns" style="margin:0 0 10px"><button class="b" data-test="hu">Thử nguồn Hũ</button><button class="b" data-test="md5">Thử nguồn MD5</button><button class="b" data-act="lay">Nạp lại tất cả</button></div><ul class="ls" id="tst"><li class="mu">Bấm thử để đo từng mirror.</li></ul></div>
+<div class="card"><h3>Phiên đăng nhập</h3><p class="mu" style="font-size:13px">Chạy được <b id="up">—</b>. Thu hồi sẽ đăng xuất admin trên MỌI thiết bị (dùng khi nghi lộ mật khẩu).</p><button class="b dg" data-act="huy_phien">Thu hồi mọi phiên</button></div></div></section>
+</main><div id="toast"></div>
+<script nonce="__NONCE__">
+(function(){
+var AP="__AP__",CSRF="__CSRF__",S=null,tab=localStorage.getItem('tab')||'tq',hb=localStorage.getItem('hb')||'hu',lf='all',busy=false;
+var $=function(s,r){return(r||document).querySelector(s)},$$=function(s,r){return Array.prototype.slice.call((r||document).querySelectorAll(s))};
+function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]})}
+var HIEN={TAI:'TÀI',XIU:'XỈU'};
+function toast(m){var d=document.createElement('div');d.textContent=m;$('#toast').appendChild(d);setTimeout(function(){d.remove()},3400)}
+function th(t){document.documentElement.setAttribute('data-t',t);localStorage.setItem('th',t)}
+th(localStorage.getItem('th')||(matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light'));
+$('#theme').addEventListener('click',function(){th(document.documentElement.getAttribute('data-t')==='dark'?'light':'dark')});
+function call(b){return fetch(AP+'/api/act',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF':CSRF},body:JSON.stringify(b)}).then(function(r){return r.json().then(function(j){j._st=r.status;return j})}).catch(function(){return{ok:false,tb:'Mất kết nối máy chủ'}})}
+function ago(s){if(s==null)return'—';if(s<90)return s+' giây';if(s<5400)return Math.round(s/60)+' phút';return Math.round(s/3600)+' giờ'}
+function hh(s){var d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return(d?d+'d ':'')+(h?h+'h ':'')+m+'m'}
+function dice(x){return x&&x.length?x.join('·'):'—'}
+function spark(a){if(!a||a.length<2)return'<div class="sub">Cần ≥ 21 lệnh để vẽ biểu đồ tỉ lệ thắng (cửa sổ 20)</div>';
+ var W=300,H=64,lo=20,hi=80,pts=a.map(function(v,i){var y=H-(Math.min(hi,Math.max(lo,v))-lo)/(hi-lo)*H;return(i/(a.length-1)*W).toFixed(1)+','+y.toFixed(1)}).join(' '),y50=H-(50-lo)/(hi-lo)*H;
+ return'<svg class="spark" viewBox="0 0 '+W+' '+H+'" preserveAspectRatio="none"><line x1="0" x2="'+W+'" y1="'+y50+'" y2="'+y50+'" stroke="currentColor" stroke-opacity=".35" stroke-dasharray="4 4"/><polyline fill="none" stroke="#2fd5ab" stroke-width="2.2" stroke-linejoin="round" points="'+pts+'"/></svg><div class="sub">Tỉ lệ thắng 20 lệnh gần nhất · nét đứt = 50% (đoán mò)</div>'}
+function card(b,d){var m=d.moi,tk=d.tk,st=d.loi?'bad':(!d.bat?'off':'ok'),stT=!d.bat?'ĐANG TẮT':(d.loi?'LỖI NGUỒN':'ĐANG CHẠY · '+d.ms+'ms');
+ var last=d.ls[0],pv='';
+ if(m){var lw=last&&last.phien===m.phien_truoc;pv='<div class="prev"><span>Phiên trước <b>#'+m.phien_truoc+'</b> · '+dice(m.xuc_xac)+' = '+(m.tong==null?'—':m.tong)+' · <span class="'+(m.ket_qua==='TAI'?'T':'X')+'">'+HIEN[m.ket_qua]+'</span></span><span>'+(lw?(last.trang==='WIN'?'<span class="W">✅ THẮNG</span>':'<span class="L">❌ THUA</span>'):'<span class="mu">⏳ chưa có dự đoán</span>')+'</span></div>'}
+ var beads='';var bl=d.ls.slice(0,40).reverse();for(var i=0;i<40;i++){var h=bl[i-(40-bl.length)];beads+=h?'<div class="bd '+(h.trang==='WIN'?'':'l')+'" title="#'+h.phien+' '+(h.trang==='WIN'?'THẮNG':'THUA')+'">'+(h.du_doan==='TAI'?'T':'X')+'</div>':'<div class="bd e">·</div>'}
+ var ex=(d.chuyen_gia||[]).slice(0,6).map(function(e){return'<div class="exr"><span title="'+esc(e.ten)+'">'+esc(e.ten)+'</span><i><u style="width:'+Math.min(100,e.w*2.2)+'%"></u></i><span>'+e.w+'%</span></div>'}).join('');
+ var cs=tk.chuoi_hien_tai.loai?(tk.chuoi_hien_tai.so+(tk.chuoi_hien_tai.loai==='WIN'?' thắng':' thua')):'—';
+ return'<article class="card"><div class="ch"><h2>'+esc(d.ten)+'</h2><span class="pill '+st+'">'+stT+'</span></div>'+
+ (m?'<div class="pred '+m.du_doan+'">'+HIEN[m.du_doan]+'</div><div class="sub">Phiên <b>#'+m.phien_tiep_theo+'</b> · tin cậy '+m.do_tin_cay+'% · P(Tài) '+m.p_tai+'%</div>':'<div class="pred no">Đang chờ dữ liệu…</div><div class="sub">'+esc(d.loi||'')+'</div>')+pv+
+ '<div class="kpis"><div class="kpi"><b class="W">'+tk.win+'</b><span>Thắng</span></div><div class="kpi"><b class="L">'+tk.lose+'</b><span>Thua</span></div><div class="kpi"><b>'+(tk.ty_le==null?'—':tk.ty_le+'%')+'</b><span>Tỉ lệ thật</span></div><div class="kpi"><b>'+cs+'</b><span>Chuỗi</span></div></div>'+
+ '<div class="vd">'+(tk.ci95?'Khoảng tin cậy 95%: <b>'+tk.ci95[0]+'–'+tk.ci95[1]+'%</b> · ':'')+esc(tk.ket_luan)+'</div>'+
+ '<div class="beads">'+beads+'</div>'+spark(tk.dong)+
+ (m&&m.backtest&&m.backtest.tong?'<div class="sub" style="margin-top:4px">Backtest nội bộ: '+m.backtest.dung+'/'+m.backtest.tong+' ('+m.backtest.ty_le+'%) · kho '+d.so_phien_kho+' phiên</div>':'')+
+ '<h3 style="margin:14px 0 6px;font-size:13px" class="mu">Chuyên gia đang có trọng số cao</h3><div class="ex">'+ex+'</div>'+
+ '<div class="btns"><button class="b" data-act="bat" data-ban="'+b+'">'+(d.bat?'Tắt API':'Bật API')+'</button><button class="b" data-act="lay" data-ban="'+b+'">Làm mới</button><a class="b" target="_blank" rel="noopener" href="/tx/'+b+'">Xem JSON</a></div></article>'}
+function rTQ(){$('#cards').innerHTML=Object.keys(S.bans).map(function(b){return card(b,S.bans[b])}).join('')}
+function rLS(){var bs=Object.keys(S.bans);$('#lsBan').innerHTML=bs.map(function(b){return'<button data-b="'+b+'" class="'+(b===hb?'on':'')+'">'+esc(S.bans[b].ten)+'</button>'}).join('');
+ var d=S.bans[hb]||S.bans[bs[0]],rows=d.ls.filter(function(h){return lf==='all'||h.trang===lf});
+ $('#lsSum').textContent=rows.length+' dòng · thắng '+d.tk.win+' / thua '+d.tk.lose;$('#csv').href=AP+'/csv/'+hb;
+ $('#lsBody').innerHTML=rows.map(function(h){var w=h.trang==='WIN';return'<tr class="'+(w?'w':'l')+'"><td>#'+h.phien+'<td class="'+(h.du_doan==='TAI'?'T':'X')+'">'+HIEN[h.du_doan]+'<td>'+(h.p!=null?h.p+'%':'—')+'<td class="'+(h.ket_qua==='TAI'?'T':'X')+'">'+HIEN[h.ket_qua]+'<td>'+dice(h.xuc_xac)+'<td>'+(h.tong==null?'—':h.tong)+'<td><span class="bg '+(w?'':'l')+'">'+(w?'✅ THẮNG':'❌ THUA')+'</span><td class="mu">'+esc(h.t)}).join('')||'<tr><td colspan="8" class="mu">Chưa có lệnh nào được chấm.</td></tr>'}
+function rKey(){var on=!!S.cfg.yeu_cau_key;$('#swB').className='tg'+(on?' on':'');$('#swT').textContent=on?'Bắt buộc key':'Công khai (không cần key)';$('#swD').textContent=on?'Chỉ khách có key hợp lệ mới gọi được /tx/hu, /tx/md5':'Ai mở link cũng thấy dự đoán';
+ $('#kCnt').textContent=S.keys.length;var now=Date.now()/1000;
+ $('#kBody').innerHTML=S.keys.map(function(k){var hd=k.het_han?(k.het_han<now?'<span class="L">Hết hạn</span>':'còn '+hh(k.het_han-now)):'Vĩnh viễn',stt=k.khoa?'<span class="pill bad">KHOÁ</span>':(k.het_han&&k.het_han<now?'<span class="pill warn">HẾT HẠN</span>':'<span class="pill ok">HOẠT ĐỘNG</span>');
+ return'<tr><td><b>'+esc(k.nhan)+'</b><br><span class="mu">'+esc(k.tao)+'</span><td><code>'+esc(k.tien_to)+'••••</code><td>'+hd+'<td>'+k.goi+'<td class="mu">'+esc(k.lan_cuoi||'—')+'<br>'+esc(k.ip_cuoi||'')+'<td>'+k.rpm+'/phút<td>'+stt+'<td><button class="b" data-k="key_khoa" data-id="'+k.id+'">'+(k.khoa?'Mở':'Khoá')+'</button> <button class="b" data-k="key_giahan" data-id="'+k.id+'">+30 ngày</button> <button class="b dg" data-k="key_xoa" data-id="'+k.id+'">Xoá</button>'}).join('')||'<tr><td colspan="8" class="mu">Chưa có key nào.</td></tr>'}
+function li(a,f){return a.length?a.map(f).join(''):'<li class="mu">Chưa có.</li>'}
+function rNK(){$('#nkL').innerHTML=li(S.nhatky,function(x){var bad=/sai|khoá/.test(x.loai);return'<li><b class="'+(bad?'L':'W')+'">'+esc(x.loai)+'</b><span>'+esc(x.t)+' · '+esc(x.ip)+'</span></li>'});
+ $('#alL').innerHTML=li(S.api_log,function(x){return'<li><b class="'+(x.st===200?'W':'L')+'">'+x.st+'</b> /tx/'+esc(x.ban)+'<span>'+esc(x.t)+' · '+esc(x.ip)+' · '+esc(x.key)+'</span></li>'});
+ $('#auL').innerHTML=li(S.audit,function(x){return'<li><b>'+esc(x.viec)+'</b> '+esc(x.ct)+'<span>'+esc(x.t)+' · '+esc(x.ip)+'</span></li>'});
+ $('#ipL').innerHTML=li(S.bi_khoa,function(x){return'<li><b class="L">'+esc(x.ip)+'</b><span>còn '+x.con+'s · sai '+x.sai+' lần</span><button class="b" data-ip="'+esc(x.ip)+'">Mở khoá</button></li>'})}
+function rHT(){var h=S.hethong,L=[];function c(ok,t,d,w){L.push('<div><span class="ic">'+(ok?'✅':(w?'⚠️':'❌'))+'</span><span><b>'+t+'</b><em>'+d+'</em></span></div>')}
+ c(h.mk_dai,'Mật khẩu admin','Dài ≥ 12 ký tự hoặc dùng hash (ADMIN_PASSWORD_HASH).',true);c(h.secret_key,'SECRET_KEY','Không có thì mỗi lần restart là bị đăng xuất.',true);
+ c(h.totp,'Xác thực 2 lớp (TOTP)','Đặt ADMIN_TOTP_SECRET để bật mã 6 số từ Authenticator.',true);c(h.https,'HTTPS + cookie __Host-','Bật khi chạy trên Render.',true);
+ c(h.gist&&h.gist_ok!==false,'Sao lưu Gist',h.gist?('Lần gần nhất: '+(h.gist_ok==null?'chưa chạy':h.gist_msg)):'Chưa cấu hình GIST_TOKEN + GIST_ID — Render free sẽ MẤT key & lịch sử khi deploy lại.',true);
+ Object.keys(h.luong).forEach(function(b){c(h.luong[b],'Luồng nạp '+b.toUpperCase(),h.luong[b]?'Đang chạy, nhịp '+h.poll+'s':'Đã chết — chó canh sẽ dựng lại trong ≤20s.')});
+ $('#ck').innerHTML=L.join('');var o=location.origin;
+ $('#eps').innerHTML=['/tx/hu','/tx/md5'].map(function(p){return'<div class="ep"><code>'+esc(o+p)+'</code><button class="b" data-cp="'+esc(o+p)+'">Chép</button></div>'}).join('');$('#up').textContent=hh(S.chay_duoc)}
+function render(){if(!S)return;$('#clock').textContent=S.bay_gio;var bad=Object.keys(S.bans).filter(function(b){return S.bans[b].loi}).length;
+ $('#live').textContent=bad?bad+' bàn lỗi nguồn':'Mọi bàn ổn';$('#live').style.color=bad?'var(--bad)':'var(--ok)';
+ ({tq:rTQ,ls:rLS,key:rKey,nk:rNK,ht:rHT})[tab]()}
+function show(t){tab=t;localStorage.setItem('tab',t);$$('.tab').forEach(function(e){e.classList.toggle('on',e.id==='t-'+t)});$$('#tabs button').forEach(function(e){e.classList.toggle('on',e.dataset.tab===t)});render();window.scrollTo(0,0)}
+function load(){if(busy||document.hidden)return;busy=true;fetch(AP+'/api/state',{cache:'no-store'}).then(function(r){if(r.status===401){location.reload();return null}return r.json()}).then(function(j){if(j){S=j;render()}busy=false}).catch(function(){busy=false;$('#live').textContent='mất kết nối'})}
+function cp(t){(navigator.clipboard?navigator.clipboard.writeText(t):Promise.reject()).then(function(){toast('Đã sao chép')}).catch(function(){toast('Trình duyệt chặn sao chép — bôi đen và chép tay')})}
+function act(b,btn){if(btn)btn.disabled=true;return call(b).then(function(j){if(btn)btn.disabled=false;if(j.tb)toast(j.tb);if(j.thoat||b.viec==='thoat'){setTimeout(function(){location.href=AP},500)}else if(j._st===403&&!j.ok){setTimeout(function(){location.reload()},900)}busy=false;load();return j})}
+document.addEventListener('click',function(e){var t=e.target.closest('button,a');if(!t)return;
+ if(t.dataset.tab){show(t.dataset.tab);return}
+ if(t.dataset.act){var a=t.dataset.act;if(a==='huy_phien'&&!confirm('Đăng xuất admin trên mọi thiết bị?'))return;act({viec:a,ban:t.dataset.ban},t);return}
+ if(t.dataset.b){hb=t.dataset.b;localStorage.setItem('hb',hb);rLS();return}
+ if(t.dataset.f){lf=t.dataset.f;$$('#lsF button').forEach(function(x){x.classList.toggle('on',x===t)});rLS();return}
+ if(t.dataset.k){var kk=t.dataset.k;if(kk==='key_xoa'&&!confirm('Xoá hẳn key này?'))return;act({viec:kk,id:t.dataset.id,ngay:30},t);return}
+ if(t.dataset.ip){act({viec:'mo_khoa_ip',ip:t.dataset.ip},t);return}
+ if(t.dataset.cp){cp(t.dataset.cp);return}
+ if(t.dataset.test){var b=t.dataset.test;t.disabled=true;$('#tst').innerHTML='<li class="mu">Đang đo…</li>';call({viec:'test_nguon',ban:b}).then(function(j){t.disabled=false;$('#tst').innerHTML=(j.kq||[]).map(function(x){return'<li><b class="'+(x.n?'W':'L')+'">'+(x.n?'OK':'LỖI')+'</b> '+esc(x.url)+'<span>'+x.ms+'ms · '+x.n+' phiên'+(x.moi_nhat?' · mới nhất #'+x.moi_nhat:'')+(x.loi?' · '+esc(x.loi):'')+'</span></li>'}).join('')||'<li class="mu">Không có kết quả</li>'});return}
+});
+$('#lsDel').addEventListener('click',function(){var d=S&&S.bans[hb];if(d&&confirm('Xoá '+d.ls.length+' dòng lịch sử của '+d.ten+'? Không khôi phục được.'))act({viec:'xoa',ban:hb})});
+$('#swB').addEventListener('click',function(){act({viec:'cfg',yeu_cau_key:!S.cfg.yeu_cau_key})});
+var link='';
+$('#kGo').addEventListener('click',function(){var n=$('#kN').value.trim();if(!n){toast('Nhập tên khách trước');return}
+ act({viec:'key_tao',nhan:n,ngay:$('#kD').value,rpm:$('#kR').value},this).then(function(j){if(j&&j.key){$('#kTok').textContent=j.key;link=location.origin+'/tx/hu?key='+j.key;$('#kNew').classList.remove('hide');$('#kN').value=''}})});
+$('#kCp').addEventListener('click',function(){cp($('#kTok').textContent)});$('#kCl').addEventListener('click',function(){cp(link)});
+setInterval(function(){load()},5000);setInterval(function(){if(S)$('#clock').textContent=new Date().toLocaleTimeString('vi-VN',{timeZone:'Asia/Ho_Chi_Minh'})},1000);
+document.addEventListener('visibilitychange',function(){if(!document.hidden)load()});
+if(['tq','ls','key','nk','ht'].indexOf(tab)<0)tab='tq';show(tab);load();
+})();
+</script></body></html>"""
+
+
+# ═══════════════ FLASK + BẢO MẬT ═══════════════
+app = Flask(__name__)
+IS_PROD = bool(os.getenv("RENDER"))
+AP = "/" + (os.getenv("ADMIN_PATH", "admin").strip("/") or "admin")
+app.secret_key = os.getenv("SECRET_KEY") or secrets.token_hex(32)
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
+app.config.update(SESSION_COOKIE_NAME="__Host-sid" if IS_PROD else "sid", SESSION_COOKIE_HTTPONLY=True,
+                  SESSION_COOKIE_SAMESITE="Strict", SESSION_COOKIE_SECURE=IS_PROD,
+                  PERMANENT_SESSION_LIFETIME=timedelta(minutes=30), MAX_CONTENT_LENGTH=32 * 1024,
+                  JSON_AS_ASCII=False)
+if not (ADMIN_PASSWORD or ADMIN_HASH): print("⚠ Chưa đặt ADMIN_PASSWORD hoặc ADMIN_PASSWORD_HASH → không đăng nhập admin được", flush=True)
+elif ADMIN_PASSWORD and not ADMIN_HASH and len(ADMIN_PASSWORD) < 12: print("⚠ ADMIN_PASSWORD nên dài ≥ 12 ký tự", flush=True)
+if not os.getenv("SECRET_KEY"): print("⚠ Chưa đặt SECRET_KEY → mỗi lần restart sẽ đăng xuất admin", flush=True)
+
+FAIL = {}                      # ip -> [số lần sai, khoá đến]
+DEM_API = {}                   # ip -> deque thời điểm gọi API
+KEY_Q = {}                     # id key -> deque
+TOTP_USED = [0]
+UA_HASH = lambda: hashlib.sha256((request.headers.get("User-Agent") or "").encode()).hexdigest()[:16]
+
+def _ip(): return request.remote_addr or "?"
+
+def ghi_log(loai, ip_=None):
+    NHAT_KY.appendleft({"t": bay_gio(), "ip": ip_ or _ip(), "loai": loai, "ua": (request.headers.get("User-Agent") or "")[:70]})
+    luu_sau(gist=False)
+
+def kiem_toan(viec, chi_tiet=""):
+    AUDIT.appendleft({"t": bay_gio(), "ip": _ip(), "viec": viec, "ct": str(chi_tiet)[:120]})
+    luu_sau()
+
+def khoa_con(ip_):
+    f = FAIL.get(ip_)
+    return int(f[1] - time.time()) if f and f[1] > time.time() else 0
+
+def sai_mk(ip_):
+    f = FAIL.setdefault(ip_, [0, 0.0]); f[0] += 1
+    if f[0] >= 5: f[1] = time.time() + min(3600, 60 * 2 ** (f[0] - 5))      # khoá luỹ thừa: 1,2,4… phút, tối đa 1 giờ
+    if len(FAIL) > 2000:
+        for k in [k for k, v in FAIL.items() if v[1] < time.time() and v[0] < 5][:1000]: FAIL.pop(k, None)
+    time.sleep(0.8)                                                           # làm chậm dò mật khẩu
+
+def kiem_tra_mk(mk):
+    if ADMIN_HASH:
+        try: return check_password_hash(ADMIN_HASH, mk)
+        except Exception: return False
+    if not ADMIN_PASSWORD: return False
+    return hmac.compare_digest(hashlib.sha256(mk.encode()).digest(), hashlib.sha256(ADMIN_PASSWORD.encode()).digest())
+
+def _totp(secret, counter):
+    key = base64.b32decode(secret + "=" * (-len(secret) % 8), casefold=True)
+    h = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+    o = h[-1] & 15
+    return "%06d" % ((struct.unpack(">I", h[o:o + 4])[0] & 0x7fffffff) % 1000000)
+
+def totp_ok(code):
+    if not TOTP_SECRET: return True
+    code = (code or "").strip().replace(" ", "")
+    if not code.isdigit(): return False
+    c = int(time.time() // 30)
+    try:
+        for dc in (-1, 0, 1):
+            if hmac.compare_digest(_totp(TOTP_SECRET, c + dc), code) and c + dc > TOTP_USED[0]:
+                TOTP_USED[0] = c + dc; return True
+    except Exception:
+        return False
+    return False
+
+def dang_nhap():
+    if not session.get("ok"): return False
+    if session.get("ua") != UA_HASH() or session.get("ep") != CFG.get("epoch", 1):
+        session.clear(); return False                                         # cookie bị lấy sang máy khác / đã thu hồi phiên
+    session.permanent = True                                                   # trượt 30 phút không thao tác thì hết phiên
+    return True
+
+def cung_nguon():
+    o = request.headers.get("Origin") or request.headers.get("Referer") or ""
+    return (not o) or o.split("//")[-1].split("/")[0] == request.host
+
+@app.before_request
+def _truoc():
+    g.nonce = secrets.token_urlsafe(16)
+
+@app.after_request
+def _header(r):
+    r.headers["X-Content-Type-Options"] = "nosniff"
+    r.headers["X-Frame-Options"] = "DENY"
+    r.headers["Referrer-Policy"] = "no-referrer"
+    r.headers["Permissions-Policy"] = "geolocation=(), camera=(), microphone=(), payment=()"
+    r.headers["Cross-Origin-Opener-Policy"] = "same-origin"
+    if IS_PROD: r.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    n = g.get("nonce", "")
+    r.headers["Content-Security-Policy"] = ("default-src 'none'; style-src 'nonce-%s'; style-src-attr 'unsafe-inline'; script-src 'nonce-%s'; connect-src 'self'; "
+                                            "img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'" % (n, n))
+    if request.path.startswith(AP): r.headers["Cache-Control"] = "no-store"
+    return r
+
+@app.errorhandler(404)
+@app.errorhandler(405)
+@app.errorhandler(413)
+def _loi_chung(e): return Response("Không tìm thấy", 404, content_type="text/plain; charset=utf-8")
+
+@app.errorhandler(500)
+def _loi500(e): return Response("Lỗi máy chủ", 500, content_type="text/plain; charset=utf-8")
+
+def tra_json(obj, ma=200, cors=True, compact=False):
+    h = {"Cache-Control": "no-store"}
+    if cors: h["Access-Control-Allow-Origin"] = "*"
+    raw = json.dumps(obj, ensure_ascii=False, indent=None if compact else 2, separators=(",", ":") if compact else None)
+    return Response(raw, ma, content_type="application/json; charset=utf-8", headers=h)
+
+# ═══════════════ API CÔNG KHAI  /tx/hu  /tx/md5 ═══════════════
+def _chuan_ban(s):
+    s = (s or "").strip().lower().replace("ũ", "u").replace(".json", "")
+    return s
+
+def _gioi_han_ip(ip_, gioi=240):
+    now_ = time.time(); q = DEM_API.setdefault(ip_, deque())
+    while q and now_ - q[0] > 60: q.popleft()
+    if len(q) >= gioi: return False
+    q.append(now_)
+    if len(DEM_API) > 5000: DEM_API.clear()
+    return True
+
+def _tim_key(tok):
+    if not tok: return None
+    hh = hashlib.sha256(tok.encode()).hexdigest()
+    for k in KEYS.values():
+        if hmac.compare_digest(k["hash"], hh): return k
+    return None
+
+def kiem_key():
+    """None = được vào. Ngược lại trả (thông báo, mã). Cũng trả nhãn key để ghi nhật ký."""
+    if not CFG.get("yeu_cau_key"): return None, "công khai"
+    tok = (request.headers.get("X-API-Key") or request.args.get("key", "")).strip()
+    if API_KEY and tok and hmac.compare_digest(tok.encode(), API_KEY.encode()): return None, "key chủ"
+    k = _tim_key(tok)
+    if not tok: return ("Cần key: thêm ?key=KEY của bạn vào link", 401), "—"
+    if not k: return ("Key không đúng", 401), "—"
+    if k.get("khoa"): return ("Key đã bị khoá", 403), k["nhan"]
+    if k.get("het_han") and k["het_han"] < time.time(): return ("Key đã hết hạn", 403), k["nhan"]
+    q = KEY_Q.setdefault(k["id"], deque()); now_ = time.time()
+    while q and now_ - q[0] > 60: q.popleft()
+    if len(q) >= int(k.get("rpm") or 60): return ("Gọi quá nhanh với key này (giới hạn %s lần/phút)" % (k.get("rpm") or 60), 429), k["nhan"]
+    q.append(now_)
+    k["lan_cuoi"] = bay_gio(); k["ip_cuoi"] = _ip(); k["goi"] = int(k.get("goi", 0)) + 1
+    luu_sau(gist=False)
+    return None, k["nhan"]
+
+def _log_api(ban, st, nhan):
+    API_LOG.appendleft({"t": bay_gio(), "ip": _ip(), "ban": ban, "st": st, "key": nhan})
+
+def dung_api(ban):
+    d = DATA[ban]; m = d["moi"]; ls = d["lich_su"]
+    last = ls[0] if ls and ls[0]["phien"] == m["phien_truoc"] else None
+    if last:
+        thang = last["trang"] == "WIN"
+        kq_dd = ("✅ THẮNG" if thang else "❌ THUA"); ic = ICON[last["trang"]]; tt = "THẮNG" if thang else "THUA"
+    else:
+        kq_dd = "⏳ CHƯA CÓ DỰ ĐOÁN CHO PHIÊN NÀY"; ic = "⏳"; tt = "CHƯA CÓ"
+    st = thong_ke(ls)
+    out = {"ban": TEN[ban],
+           "phien_truoc": m["phien_truoc"],
+           "xuc_xac": " ".join(map(str, m["xuc_xac"])) if m["xuc_xac"] else "—",
+           "tong": m["tong"],
+           "ket_qua": HIEN[m["ket_qua"]],
+           "phien_tiep_theo": m["phien_tiep_theo"],
+           "du_doan": HIEN[m["du_doan"]],
+           "ti_le": "%.1f%%" % m["do_tin_cay"],
+           "ket_qua_du_doan": kq_dd,
+           "thang_thua": tt,
+           "icon": ic,
+           "cap_nhat": bay_gio(),
+           "thong_ke": {"thang": st["win"], "thua": st["lose"], "ty_le_thang_that": ("%.1f%%" % st["ty_le"]) if st["ty_le"] is not None else "—"}}
+    if d["loi"]: out["canh_bao"] = "Nguồn dữ liệu đang lỗi (%s) — đang trả dự đoán gần nhất" % d["loi"]
+    return out
+
+def dang_chu(o):
+    return "\n".join(["Phiên trước #%s" % o["phien_truoc"], "Xúc xắc: %s" % o["xuc_xac"], "Kết quả: %s" % o["ket_qua"],
+                      "Phiên tiếp theo #%s" % o["phien_tiep_theo"], "Dự đoán: %s" % o["du_doan"], "Tỉ lệ: %s" % o["ti_le"],
+                      "Kết quả dự đoán: %s" % o["ket_qua_du_doan"], "Cập nhật: %s" % o["cap_nhat"]])
+
+def _vao_api(ban_raw):
+    """chung cho /tx/<ban> và /tx/<ban>/lich-su. Trả (ban, None) hoặc (None, Response)."""
+    compact = request.args.get("compact") == "1"
+    if not _gioi_han_ip(_ip()):
+        return None, tra_json({"loi": "gọi quá nhanh, thử lại sau ít giây"}, 429, compact=compact)
+    ban = _chuan_ban(ban_raw)
+    if ban not in DATA: return None, tra_json({"loi": "bàn không tồn tại", "ban_hop_le": ["hu", "md5"]}, 404, compact=compact)
+    loi, nhan = kiem_key()
+    if loi:
+        _log_api(ban, loi[1], nhan); return None, tra_json({"loi": loi[0]}, loi[1], compact=compact)
+    d = DATA[ban]
+    if not d["bat"]:
+        _log_api(ban, 503, nhan); return None, tra_json({"loi": "API bàn này đang tắt"}, 503, compact=compact)
+    if not d["moi"]:
+        SAN_SANG[ban].wait(8)                                  # vừa khởi động: chờ lượt nạp đầu tiên thay vì trả lỗi ngay
+        if not d["moi"]:
+            _log_api(ban, 503, nhan)
+            return None, tra_json({"ban": TEN[ban], "trang_thai": "ĐANG TẢI DỮ LIỆU", "chi_tiet": d["loi"] or "chờ lượt nạp đầu tiên",
+                                   "thong_bao": "Thử lại sau vài giây"}, 503, compact=compact)
+    _log_api(ban, 200, nhan)
+    return ban, None
+
+@app.get("/tx/<ban>")
+def api(ban):
+    ban, err = _vao_api(ban)
+    if err: return err
+    o = dung_api(ban)
+    if request.args.get("format") == "text":
+        return Response(dang_chu(o), content_type="text/plain; charset=utf-8", headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"})
+    return tra_json(o, compact=request.args.get("compact") == "1")
+
+@app.get("/tx/<ban>/lich-su")
+def api_ls(ban):
+    ban, err = _vao_api(ban)
+    if err: return err
+    try: lim = max(1, min(HIST_MAX, int(request.args.get("limit", 50))))
+    except ValueError: lim = 50
+    ls = DATA[ban]["lich_su"]
+    st = thong_ke(ls)
+    return tra_json({"ban": TEN[ban], "cap_nhat": bay_gio(),
+                     "thong_ke": {"thang": st["win"], "thua": st["lose"], "ty_le_thang_that": ("%.1f%%" % st["ty_le"]) if st["ty_le"] is not None else "—"},
+                     "lich_su": [{"phien": h["phien"], "xuc_xac": " ".join(map(str, h["xuc_xac"])) if h["xuc_xac"] else "—", "tong": h.get("tong"),
+                                  "ket_qua": HIEN[h["ket_qua"]], "du_doan": HIEN[h["du_doan"]], "ti_le": ("%.1f%%" % h["p"]) if h.get("p") else None,
+                                  "ket_qua_du_doan": ("✅ THẮNG" if h["trang"] == "WIN" else "❌ THUA"), "icon": ICON[h["trang"]]} for h in ls[:lim]]},
+                    compact=request.args.get("compact") == "1")
+
+@app.get("/health")
+def health(): return "ok"
+
+@app.route("/")
+def goc():
+    return tra_json({"ok": True, "endpoints": ["/tx/hu", "/tx/md5"], "huong_dan": "thêm ?format=text để xem dạng chữ"}, compact=True)
+
+# ═══════════════ ADMIN: ĐĂNG NHẬP ═══════════════
+def _html(tpl, **kw):
+    for k, v in kw.items(): tpl = tpl.replace("__" + k.upper() + "__", str(v))
+    return Response(tpl, content_type="text/html; charset=utf-8")
+
+def _esc(s): return (str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;"))
+
+@app.route(AP, methods=["GET", "POST"])
+def admin():
+    ip_ = _ip()
+    loi = "" if (ADMIN_PASSWORD or ADMIN_HASH) else "Chưa đặt mật khẩu admin trên máy chủ (biến ADMIN_PASSWORD)."
+    if request.method == "POST":
+        cho = khoa_con(ip_)
+        if not cung_nguon() or not hmac.compare_digest(str(request.form.get("csrf", "")), str(session.get("lcsrf", "x"))):
+            loi = "Phiên đăng nhập không hợp lệ, hãy tải lại trang."
+        elif cho:
+            loi = "Thử sai quá nhiều — khoá thêm %d giây." % cho; ghi_log("bị khoá")
+        elif kiem_tra_mk(request.form.get("mk", "")) and totp_ok(request.form.get("otp", "")):
+            FAIL.pop(ip_, None); session.clear()
+            session["ok"] = True; session["csrf"] = secrets.token_hex(16); session["ua"] = UA_HASH()
+            session["ep"] = CFG.get("epoch", 1); session.permanent = True
+            ghi_log("đăng nhập OK")
+            return redirect(AP)
+        else:
+            sai_mk(ip_); ghi_log("sai mật khẩu" + (" / mã 2FA" if TOTP_SECRET else "")); loi = "Sai mật khẩu%s." % (" hoặc mã 2FA" if TOTP_SECRET else "")
+    if not dang_nhap():
+        session["lcsrf"] = session.get("lcsrf") or secrets.token_hex(16)
+        return _html(LOGIN, nonce=g.nonce, csrf=session["lcsrf"], loi=_esc(loi), otp="1" if TOTP_SECRET else "0",
+                     khoa=khoa_con(ip_), ap=AP)
+    return _html(ADMIN_PAGE, nonce=g.nonce, csrf=session["csrf"], ap=AP)
+
+# ═══════════════ ADMIN: DỮ LIỆU + THAO TÁC ═══════════════
+def _key_pub(k):
+    return {"id": k["id"], "nhan": k["nhan"], "tien_to": k.get("tien_to", ""), "tao": k.get("tao", ""), "het_han": k.get("het_han", 0),
+            "rpm": k.get("rpm", 60), "khoa": bool(k.get("khoa")), "goi": k.get("goi", 0), "lan_cuoi": k.get("lan_cuoi", ""), "ip_cuoi": k.get("ip_cuoi", "")}
+
+def _state():
+    now_ = time.time(); bans = {}
+    with LOCK:
+        for b, d in DATA.items():
+            m = d["moi"]; ls = d["lich_su"]
+            bans[b] = {"ten": TEN[b], "bat": d["bat"], "loi": d["loi"], "ms": d["ms"], "n_ok": d["n_ok"], "n_loi": d["n_loi"],
+                       "tuoi_giay": int(now_ - d["ok_ts"]) if d["ok_ts"] else None, "mirror": d["mirror"], "so_phien_kho": len(d["chuoi"]),
+                       "moi": ({k: m[k] for k in ("phien_truoc", "xuc_xac", "tong", "ket_qua", "phien_tiep_theo", "du_doan", "p_tai", "do_tin_cay",
+                                                  "backtest", "ti_le", "cap_nhat")} if m else None),
+                       "chuyen_gia": (m["phan_tich"][:8] if m else []), "tk": thong_ke(ls),
+                       "ls": [{"phien": h["phien"], "du_doan": h["du_doan"], "ket_qua": h["ket_qua"], "xuc_xac": h["xuc_xac"], "tong": h.get("tong"),
+                               "p": h.get("p"), "trang": h["trang"], "t": h.get("t", "")} for h in ls[:100]]}
+        keys = [_key_pub(k) for k in sorted(KEYS.values(), key=lambda k: k.get("tao", ""), reverse=True)]
+        cfg = dict(CFG); audit = list(AUDIT)[:40]; nk = list(NHAT_KY)[:40]; al = list(API_LOG)[:60]
+    bi_khoa = [{"ip": ip_, "con": khoa_con(ip_), "sai": f[0]} for ip_, f in FAIL.items() if khoa_con(ip_)]
+    return {"ok": True, "bay_gio": bay_gio(), "chay_duoc": int(now_ - BOOT), "bans": bans, "keys": keys, "cfg": cfg, "audit": audit,
+            "nhatky": nk, "api_log": al, "bi_khoa": bi_khoa, "ap": AP,
+            "hethong": {"totp": bool(TOTP_SECRET), "hash": bool(ADMIN_HASH), "secret_key": bool(os.getenv("SECRET_KEY")),
+                        "mk_dai": bool(ADMIN_HASH) or len(ADMIN_PASSWORD) >= 12, "gist": bool(GIST_TOKEN and GIST_ID), "gist_ok": _gist_state["ok"],
+                        "gist_msg": _gist_state["msg"], "api_key_chu": bool(API_KEY), "poll": POLL, "https": IS_PROD, "store": STORE,
+                        "luong": {b: bool(_LUONG.get(b) and _LUONG[b].is_alive()) for b in URLS}, "mirrors": {b: URLS[b] for b in URLS}}}
+
+def jr(obj, ma=200):
+    return tra_json(obj, ma, cors=False, compact=True)
+
+def _quyen():
+    return dang_nhap() and cung_nguon() and hmac.compare_digest(request.headers.get("X-CSRF", ""), str(session.get("csrf", "x")))
+
+@app.get(AP + "/api/state")
+def api_state():
+    if not dang_nhap(): return jr({"ok": False, "loi": "het_phien"}, 401)
+    return jr(_state())
+
+_ALPHA = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+def _tao_token():
+    blk = lambda: "".join(secrets.choice(_ALPHA) for _ in range(4))
+    return "PAW-%s-%s-%s-%s" % (blk(), blk(), blk(), blk())
+
+@app.post(AP + "/api/act")
+def act():
+    if not _quyen(): return jr({"ok": False, "loi": "Phiên hết hạn — tải lại trang"}, 403)
+    j = request.get_json(silent=True) or {}
+    viec = str(j.get("viec") or ""); ban = j.get("ban")
+    if viec == "thoat":
+        ghi_log("đăng xuất"); session.clear(); return jr({"ok": True})
+    if viec == "lay":
+        for b in ([ban] if ban in DATA else list(DATA)):
+            threading.Thread(target=cap_nhat, args=(b,), daemon=True).start()
+        kiem_toan("làm mới nguồn", ban or "tất cả"); return jr({"ok": True, "tb": "Đang nạp lại dữ liệu nguồn…"})
+    if viec == "bat" and ban in DATA:
+        with LOCK: DATA[ban]["bat"] = not DATA[ban]["bat"]; bat = DATA[ban]["bat"]
+        kiem_toan("bật API" if bat else "tắt API", ban); return jr({"ok": True, "tb": "%s: %s" % (TEN[ban], "ĐÃ BẬT" if bat else "ĐÃ TẮT")})
+    if viec == "xoa" and ban in DATA:
+        with LOCK: n = len(DATA[ban]["lich_su"]); DATA[ban]["lich_su"] = []
+        kiem_toan("xoá lịch sử", "%s (%d dòng)" % (ban, n)); return jr({"ok": True, "tb": "Đã xoá %d dòng lịch sử %s" % (n, TEN[ban])})
+    if viec == "cfg":
+        with LOCK:
+            if "yeu_cau_key" in j: CFG["yeu_cau_key"] = bool(j["yeu_cau_key"])
+        kiem_toan("bắt buộc key", CFG["yeu_cau_key"])
+        return jr({"ok": True, "tb": "API giờ %s" % ("CẦN KEY" if CFG["yeu_cau_key"] else "MỞ CÔNG KHAI")})
+    if viec == "key_tao":
+        nhan = str(j.get("nhan") or "").strip()[:40]
+        if not nhan: return jr({"ok": False, "tb": "Nhập tên/ghi chú khách"}, 400)
+        try: ngay = float(j.get("ngay") or 0); rpm = int(j.get("rpm") or 60)
+        except (TypeError, ValueError): return jr({"ok": False, "tb": "Số ngày / giới hạn không hợp lệ"}, 400)
+        ngay = max(0.0, min(3650.0, ngay)); rpm = max(1, min(600, rpm))
+        tok = _tao_token(); kid = secrets.token_hex(4)
+        with LOCK:
+            KEYS[kid] = {"id": kid, "nhan": nhan, "tien_to": tok[:8], "hash": hashlib.sha256(tok.encode()).hexdigest(), "tao": bay_gio(),
+                         "het_han": (time.time() + ngay * 86400) if ngay else 0, "rpm": rpm, "khoa": False, "goi": 0, "lan_cuoi": "", "ip_cuoi": ""}
+        kiem_toan("tạo key", "%s · %s ngày · %d/phút" % (nhan, ngay or "vĩnh viễn", rpm))
+        return jr({"ok": True, "key": tok, "tb": "Đã tạo key — chỉ hiện MỘT LẦN, hãy sao chép ngay"})
+    if viec in ("key_khoa", "key_xoa", "key_giahan"):
+        k = KEYS.get(str(j.get("id")))
+        if not k: return jr({"ok": False, "tb": "Không thấy key"}, 404)
+        with LOCK:
+            if viec == "key_khoa": k["khoa"] = not k.get("khoa"); tb = "Đã %s key %s" % ("KHOÁ" if k["khoa"] else "MỞ", k["nhan"])
+            elif viec == "key_xoa": KEYS.pop(k["id"], None); tb = "Đã xoá key %s" % k["nhan"]
+            else:
+                try: them = max(0.0, min(3650.0, float(j.get("ngay") or 0)))
+                except (TypeError, ValueError): return jr({"ok": False, "tb": "Số ngày không hợp lệ"}, 400)
+                base = max(k.get("het_han") or 0, time.time()) if (k.get("het_han") or them) else 0
+                k["het_han"] = base + them * 86400 if them else 0; k["khoa"] = False
+                tb = "Đã gia hạn %s thêm %g ngày" % (k["nhan"], them)
+        kiem_toan(viec, tb); return jr({"ok": True, "tb": tb})
+    if viec == "test_nguon" and ban in DATA:
+        kq = []
+        for u in URLS[ban]:
+            t0 = time.time(); rows, err = _fetch_one(u)
+            kq.append({"url": u, "ms": int((time.time() - t0) * 1000), "n": len(rows), "moi_nhat": rows[-1]["id"] if rows else None, "loi": err})
+        return jr({"ok": True, "kq": kq})
+    if viec == "mo_khoa_ip":
+        FAIL.pop(str(j.get("ip")), None); kiem_toan("mở khoá IP", j.get("ip")); return jr({"ok": True, "tb": "Đã mở khoá IP"})
+    if viec == "huy_phien":
+        with LOCK: CFG["epoch"] = int(CFG.get("epoch", 1)) + 1
+        kiem_toan("thu hồi mọi phiên admin"); session.clear(); return jr({"ok": True, "tb": "Đã đăng xuất mọi thiết bị", "thoat": True})
+    return jr({"ok": False, "tb": "Thao tác không hợp lệ"}, 400)
+
+@app.get(AP + "/csv/<ban>")
+def xuat_csv(ban):
+    if not dang_nhap() or ban not in DATA: abort(404)
+    ok = lambda v: str(v).replace(",", " ").replace("\n", " ")
+    dong = ["phien,du_doan,ket_qua,xuc_xac,tong,ti_le,trang,luc"] + ["%s,%s,%s,%s,%s,%s,%s,%s" % (h["phien"], ok(h["du_doan"]), ok(h["ket_qua"]), "-".join(map(str, h["xuc_xac"])),
+                                                              h.get("tong", ""), h.get("p", ""), ok(h["trang"]), ok(h.get("t", ""))) for h in DATA[ban]["lich_su"]]
+    return Response("\n".join(dong), content_type="text/csv; charset=utf-8", headers={"Content-Disposition": "attachment; filename=%s.csv" % ban})
+
+bat_dau()
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.getenv("PORT", 5000)), threaded=True)
